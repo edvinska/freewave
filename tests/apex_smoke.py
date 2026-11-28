@@ -1,0 +1,21 @@
+"""Real MP3 Auto Session, transition, manual takeover and cancelled preload."""
+import os, base64
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+p=Path(__file__).resolve().parents[1]
+with sync_playwright() as w:
+ b=w.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--disable-software-rasterizer','--no-zygote','--single-process'],timeout=5000)
+ page=b.new_page(viewport={'width':393,'height':852},is_mobile=True,has_touch=True);errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.set_default_timeout(7000)
+ page.set_content((p/'mixer.html').read_text().replace('<script type="module" src="./mixer.js"></script>','').replace('<link rel="stylesheet" href="./mixer.css">','<style>'+(p/'mixer.css').read_text()+'</style>'))
+ audio={f'./practice/{f.name}':base64.b64encode(f.read_bytes()).decode() for f in (p/'practice').glob('*.mp3')}
+ page.evaluate('''audio=>{let d=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>d.get(k)||null,setItem:(k,v)=>d.set(k,v)}});window.delayFetch=false;window.fetch=async url=>{if(window.delayFetch)await new Promise(r=>setTimeout(r,900));let bytes=audio[url];return {ok:!!bytes,arrayBuffer:async()=>Uint8Array.from(atob(bytes),c=>c.charCodeAt(0)).buffer}}}''',audio)
+ page.add_script_tag(content=(p/'mixer.js').read_text());page.locator('#lessons .lesson').nth(29).get_by_role('button',name='Start exercise').click();page.locator('#apex-duration').select_option('2');page.locator('#apex-start').click()
+ page.wait_for_function('apex?.ready && decks.A.playing && level(decks.A.meter)>.001');assert page.locator('#apex-now').inner_text()=='Lime Signal';assert page.locator('#apex-upnext').inner_text()=='Violet Circuit';page.locator('#apex-next').click();page.wait_for_function('apex?.phase==="blend" && decks.B.playing && level(decks.B.meter)>.001');page.wait_for_function('apex?.index===1 && apex.ready && !decks.A.playing && decks.B.playing && Number($("xfade").value)===100');assert page.locator('#apex-now').inner_text()=='Violet Circuit';page.locator('#apex-take').click();assert page.evaluate('!apex && decks.B.playing && Number($("xfade").value)===100');page.locator('#lesson-complete').click();assert page.locator('#progress').inner_text()=='1 / 30';page.locator('#stopall').click()
+ # Shorten the planned set to two real tracks; move the audio clock near its natural ending without a UI seek, which deliberately cancels auto mode.
+ page.locator('#set-build').click();page.evaluate('setPlan=setPlan.slice(0,2)');page.locator('#apex-source').select_option('set');page.locator('#apex-start').click();page.wait_for_function('apex?.ready');page.evaluate('apexDo(()=>seek(apex.deck,apex.deck.buffer.duration-1.8))');page.wait_for_function('apex?.index===1 && apex.phase==="playing"');page.evaluate('apexDo(()=>seek(apex.deck,apex.deck.buffer.duration-.25))');page.wait_for_function('!apex && events.has("apexDone")');assert 'Session complete' in page.locator('#apex-status').inner_text();assert page.evaluate('Object.values(decks).every(d=>!d.playing)')
+ # Cancel pending first-track decode; the guarded load must not overwrite or start a deck later.
+ page.evaluate('window.delayFetch=true;window.previousA=decks.A.track');page.locator('#apex-start').click();page.wait_for_function('apex?.phase==="loading" && decks.A.loading');page.locator('#apex-stop').click();page.wait_for_function('!decks.A.loading');assert page.evaluate('!apex && decks.A.track===previousA && !decks.A.playing && !decks.B.playing');page.evaluate('window.delayFetch=false')
+ # Physical/manual fader change releases session, rather than fighting the slider.
+ page.locator('#apex-start').click();page.wait_for_function('apex?.ready');page.locator('#xfade').evaluate('e=>{e.value=25;e.dispatchEvent(new Event("input",{bubbles:true}))}');assert page.evaluate('!apex && decks.A.playing && Number($("xfade").value)===25');page.locator('#stopall').click()
+ assert page.evaluate('document.documentElement.scrollWidth<=innerWidth');assert not errors,errors
+ print('PASS real MP3 automatic session, preloading, skip blend, manual takeover, Academy, natural transition and final end, stale load cancellation, manual fader, iPhone viewport');b.close()
